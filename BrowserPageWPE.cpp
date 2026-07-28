@@ -105,6 +105,20 @@ static bool bpwpe_force_low_mem()
     return cached != 0;
 }
 
+/* Reap the WebProcess on every top-level navigation (bound memory to one page instead of letting a
+ * long-lived card accumulate heap/cache across a session -> the pressure-thrash fix on 512MB). The cold
+ * WebProcess respawn is the cost. env BPWPE_REAP_ON_NAV=1 (Pre 3 device-profile) / =0 off / else falls
+ * back to the low-memory autodetect. Evaluated once. */
+static bool bpwpe_reap_on_nav()
+{
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    const char* e = getenv("BPWPE_REAP_ON_NAV");
+    if (e) { cached = (atoi(e) != 0) ? 1 : 0; return cached != 0; }
+    cached = bpwpe_force_low_mem() ? 1 : 0;
+    return cached != 0;
+}
+
 /* ---- Editor-focus → webOS VKB bridge (2.52 / 2.0 API). WPE has no QtWebKit microFocusChanged
  * signal; the WebView instead drives a WebKitInputMethodContext when an editable element gains or
  * loses focus. We subclass it, override notify_focus_in/out, and forward to the page, which raises
@@ -808,7 +822,10 @@ void BrowserPageWPE::ensureWebView()
      * on card close (both fixed), NOT the cache. WEB_BROWSER model keeps a real resource/bf cache (faster
      * repeat loads + back/forward); WebKit's memory-pressure settings evict under load. DOCUMENT_VIEWER
      * fallback via /tmp/atlas_nocache if memory regresses. */
-    bool s_cacheOn = (access("/tmp/atlas_nocache", F_OK) != 0);
+    /* Low-memory: use the DOCUMENT_VIEWER cache model (minimal resource cache, no dead-page retention)
+     * instead of WEB_BROWSER, so the WebProcess footprint stays small on 512MB — pairs with reap-on-nav
+     * and the bf-cache disable below. Overridable off the low-mem path via /tmp/atlas_nocache as before. */
+    bool s_cacheOn = (access("/tmp/atlas_nocache", F_OK) != 0) && !bpwpe_force_low_mem();
     webkit_web_context_set_cache_model(ctx, s_cacheOn ? WEBKIT_CACHE_MODEL_WEB_BROWSER : WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
 
     /* Render at the FULL device width. The adapter seeds m_virtualWindowWidth at ~960, which
@@ -995,7 +1012,9 @@ void BrowserPageWPE::ensureWebView()
      * A headless readout for on-device web-compat debugging (why site X rejects us / fails to load) with
      * no inspector; off by default so production pays nothing. */
     webkit_settings_set_enable_write_console_messages_to_stdout(s, access("/tmp/atlas_console", F_OK) == 0 ? TRUE : FALSE);
-    webkit_settings_set_enable_page_cache(s, (access("/tmp/atlas_nocache", F_OK) != 0) ? TRUE : FALSE);   /* bf-cache = instant back/forward; /dev/shm + leak fixes made the OOM moot. Disable via /tmp/atlas_nocache */
+    /* bf-cache = instant back/forward, but it retains prior pages in memory. Off in low-memory (keeps the
+     * WebProcess small on 512MB; back/forward reloads instead) or via /tmp/atlas_nocache. */
+    webkit_settings_set_enable_page_cache(s, (access("/tmp/atlas_nocache", F_OK) != 0 && !bpwpe_force_low_mem()) ? TRUE : FALSE);
     /* Runtime double-gating: these ship as build flags in the engine but WPE defaults them OFF, so the
      * embedder must flip them on. EME uses WebKit's built-in ClearKey CDM (no external DRM needed).
      * requestIdleCallback + LinkPrefetch are widely-used modern-web APIs defaulted off on WPE — enable via
@@ -1660,6 +1679,16 @@ void BrowserPageWPE::openUrl(const char* url)
     if (m_prewarmBlank) {
         m_prewarmBlank = false;
         if ((m_private || m_simpleMode) && m_webView) { g_object_unref(m_webView); m_webView = nullptr; }
+    }
+    /* REAP-ON-NAV (low memory): terminate the existing WebProcess before a new top-level load so the fresh
+     * page starts with a clean heap/cache instead of the card accumulating memory across the whole session.
+     * Only when a real WebView is still alive (prewarm teardown above may have cleared it) and we're loading
+     * a real page (not about:/data:). One cold WebProcess spawn is the cost; see bpwpe_reap_on_nav(). */
+    if (m_webView && bpwpe_reap_on_nav()
+        && u.compare(0, 6, "about:") != 0 && u.compare(0, 5, "data:") != 0) {
+        WLOG("reap-on-nav: terminating previous WebProcess before loading '%s'", u.c_str());
+        webkit_web_view_terminate_web_process(m_webView);
+        g_object_unref(m_webView); m_webView = nullptr;
     }
     ensureWebView();
     /* WebKit needs a scheme or it returns WebKitPolicyError 101 "URL can't be shown".
