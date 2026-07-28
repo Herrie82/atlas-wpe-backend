@@ -77,6 +77,34 @@ static int lunaConfInt(const char* key)
     return val;
 }
 
+/* Low-memory device / forced viewport-only rendering. On a 512MB single-core phone (HP Pre 3) the
+ * multi-screen-tall pan buffer is too heavy, AND the STOCK Mojo browser UI can't send the per-card
+ * "atlas-simple:" marker. So the backend self-selects SIMPLE (viewport-only) rendering for EVERY page
+ * when it sees a low-RAM device or is explicitly told to. Evaluated once (cached).
+ *   env BPWPE_FORCE_SIMPLE=1  -> force ON  (set by the Pre 3 boot wrapper)
+ *   env BPWPE_FORCE_SIMPLE=0  -> force OFF (escape hatch; wins over the RAM autodetect)
+ *   /tmp/atlas_force_simple    -> force ON at runtime (no wrapper restart)
+ *   else                       -> ON if /proc/meminfo MemTotal <= ~640MB (catches 512MB devices)
+ * The TouchPad (~1GB MemTotal, no env/file) evaluates to false, so its behavior is unchanged. */
+static bool bpwpe_force_low_mem()
+{
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    const char* e = getenv("BPWPE_FORCE_SIMPLE");
+    if (e) { cached = (atoi(e) != 0) ? 1 : 0; return cached != 0; }
+    if (access("/tmp/atlas_force_simple", F_OK) == 0) { cached = 1; return true; }
+    long memTotalKb = 0;
+    FILE* mf = fopen("/proc/meminfo", "r");
+    if (mf) {
+        char line[128];
+        while (fgets(line, sizeof(line), mf))
+            if (sscanf(line, "MemTotal: %ld kB", &memTotalKb) == 1) break;
+        fclose(mf);
+    }
+    cached = (memTotalKb > 0 && memTotalKb <= 640000) ? 1 : 0;   /* 512MB phones ~450-500MB MemTotal */
+    return cached != 0;
+}
+
 /* ---- Editor-focus → webOS VKB bridge (2.52 / 2.0 API). WPE has no QtWebKit microFocusChanged
  * signal; the WebView instead drives a WebKitInputMethodContext when an editable element gains or
  * loses focus. We subclass it, override notify_focus_in/out, and forward to the page, which raises
@@ -1607,6 +1635,13 @@ void BrowserPageWPE::openUrl(const char* url)
             if (u.empty()) u = "about:blank";
             WLOG("simple marker -> viewport mode (mult=1); target='%s'", u.c_str());
         }
+    }
+    /* Low-memory device / forced simple: render EVERY page viewport-only even without the marker.
+     * This is what lets the unmodified stock Mojo browser (which never sends atlas-simple:) run on a
+     * 512MB Pre 3, and it belt-and-suspenders the Enyo app too. No-op on the TouchPad (see helper). */
+    if (!m_simpleMode && bpwpe_force_low_mem()) {
+        m_simpleMode = true;
+        WLOG("low-memory device/env -> forcing simple (viewport) mode");
     }
     /* A pre-warmed (about:blank, non-private) WebView can't serve a private card — tear it down so
      * ensureWebView() rebuilds it ephemeral. Non-private navigations reuse the warm WebProcess.
