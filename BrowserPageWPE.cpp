@@ -824,6 +824,13 @@ void BrowserPageWPE::ensureWebView()
     /* Screen dims from webOS config (luna.conf), falling back to the framebuffer — never hardcoded. */
     int screenW = lunaConfInt("DisplayWidth");
     int screenH = lunaConfInt("DisplayHeight");
+    /* Device screen-size override (HP Pre 3): webOS 2.2.4 reports the LEGACY-COMPAT logical panel size in
+     * luna.conf (DisplayWidth=320, DisplayHeight=480) even though the panel is physically 480x800 (it scales
+     * legacy apps 1.5x). Trusting luna.conf here makes the browser viewport square (480x480) — pages lay out
+     * in half the height and 100vh is wrong. The Pre 3 boot wrapper's device-profile sets BPWPE_SCREEN_W=480
+     * / BPWPE_SCREEN_H=800 so we render at the real panel size. No env on the TouchPad -> luna.conf wins. */
+    { const char* ew = getenv("BPWPE_SCREEN_W"); if (ew && atoi(ew) > 0) screenW = atoi(ew);
+      const char* eh = getenv("BPWPE_SCREEN_H"); if (eh && atoi(eh) > 0) screenH = atoi(eh); }
     if (screenW <= 0 || screenH <= 0) {
         int fbfd = open("/dev/fb0", O_RDONLY);
         if (fbfd >= 0) { struct fb_var_screeninfo vi;
